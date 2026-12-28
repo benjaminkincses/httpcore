@@ -150,6 +150,45 @@ async def test_h11_timeout_during_request():
 
 
 @pytest.mark.anyio
+async def test_h11_cancelled_write_closes_request_body():
+    body_closed = False
+
+    async def request_body() -> typing.AsyncIterator[bytes]:
+        nonlocal body_closed
+        try:
+            yield b"body"
+        finally:
+            # Release can itself require an await checkpoint.
+            await anyio.sleep(0)
+            body_closed = True
+
+    class CancelBodyWriteStream(httpcore.AsyncMockStream):
+        def __init__(self, cancel_scope: anyio.CancelScope) -> None:
+            super().__init__([])
+            self.cancel_scope = cancel_scope
+            self.writes = 0
+
+        async def write(
+            self, buffer: bytes, timeout: typing.Optional[float] = None
+        ) -> None:
+            self.writes += 1
+            if self.writes == 2:
+                self.cancel_scope.cancel()
+                await anyio.sleep(0)
+            await super().write(buffer, timeout)
+
+    origin = httpcore.Origin(b"http", b"example.com", 80)
+    with anyio.CancelScope() as cancel_scope:
+        stream = CancelBodyWriteStream(cancel_scope)
+        conn = httpcore.AsyncHTTP11Connection(origin, stream)
+        await conn.request("POST", "http://example.com/", content=request_body())
+
+    assert cancel_scope.cancelled_caught
+    assert conn.is_closed()
+    assert body_closed
+
+
+@pytest.mark.anyio
 async def test_h11_timeout_during_response():
     """
     An async timeout on an HTTP/1.1 during the response reading

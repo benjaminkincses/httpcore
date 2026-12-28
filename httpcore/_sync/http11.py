@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import logging
 import ssl
+import sys
 import time
 import types
 import typing
@@ -154,7 +155,11 @@ class HTTP11Connection(ConnectionInterface):
         timeout = timeouts.get("write", None)
 
         assert isinstance(request.stream, typing.Iterable)
-        body = request.stream.__iter__()
+        # Keep compatibility with Python 3.8 and 3.9.
+        if sys.version_info >= (3, 10):  # pragma: nocover
+            body = iter(request.stream)
+        else:  # pragma: nocover
+            body = request.stream.__iter__()
         try:
             for chunk in body:
                 event = h11.Data(data=chunk)

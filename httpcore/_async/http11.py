@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import logging
 import ssl
+import sys
 import time
 import types
 import typing
@@ -154,7 +155,11 @@ class AsyncHTTP11Connection(AsyncConnectionInterface):
         timeout = timeouts.get("write", None)
 
         assert isinstance(request.stream, typing.AsyncIterable)
-        body = aiter(request.stream)
+        # Keep compatibility with Python 3.8 and 3.9.
+        if sys.version_info >= (3, 10):  # pragma: nocover
+            body = aiter(request.stream)
+        else:  # pragma: nocover
+            body = request.stream.__aiter__()
         try:
             async for chunk in body:
                 event = h11.Data(data=chunk)

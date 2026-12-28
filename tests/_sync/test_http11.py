@@ -437,3 +437,49 @@ def test_http11_write_error_closes_request_body():
         assert response.content == b""
 
     assert body_closed
+
+
+
+@pytest.mark.parametrize("with_close", [False, True])
+@pytest.mark.parametrize("write_error", [False, True])
+def test_http11_request_body_iterator_close_is_optional(with_close, write_error):
+    class Body:
+        def __init__(self) -> None:
+            self.index = 0
+            self.close_count = 0
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            return self
+
+        def __next__(self) -> bytes:
+            if self.index == 2:
+                raise StopIteration
+            self.index += 1
+            return b"chunk"
+
+    class BodyWithClose(Body):
+        def close(self) -> None:
+            self.close_count += 1
+
+    class Stream(httpcore.MockStream):
+        def __init__(self) -> None:
+            status = b"413 Payload Too Large" if write_error else b"200 OK"
+            super().__init__([b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\n\r\n"])
+            self.writes = 0
+
+        def write(
+            self, buffer: bytes, timeout: typing.Optional[float] = None
+        ) -> None:
+            self.writes += 1
+            if write_error and self.writes == 3:
+                raise httpcore.WriteError("Simulated write failure")
+            super().write(buffer, timeout)
+
+    body = BodyWithClose() if with_close else Body()
+    origin = httpcore.Origin(b"https", b"example.com", 443)
+    with httpcore.HTTP11Connection(origin, Stream()) as conn:
+        response = conn.request("POST", "https://example.com/", content=body)
+        assert response.status == (413 if write_error else 200)
+        assert response.content == b""
+
+    assert body.close_count == (1 if with_close else 0)

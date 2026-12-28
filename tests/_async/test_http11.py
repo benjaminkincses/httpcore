@@ -437,3 +437,49 @@ async def test_http11_write_error_closes_request_body():
         assert response.content == b""
 
     assert body_closed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("with_close", [False, True])
+@pytest.mark.parametrize("write_error", [False, True])
+async def test_http11_request_body_iterator_close_is_optional(with_close, write_error):
+    class Body:
+        def __init__(self) -> None:
+            self.index = 0
+            self.close_count = 0
+
+        def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            return self
+
+        async def __anext__(self) -> bytes:
+            if self.index == 2:
+                raise StopAsyncIteration
+            self.index += 1
+            return b"chunk"
+
+    class BodyWithClose(Body):
+        async def aclose(self) -> None:
+            self.close_count += 1
+
+    class Stream(httpcore.AsyncMockStream):
+        def __init__(self) -> None:
+            status = b"413 Payload Too Large" if write_error else b"200 OK"
+            super().__init__([b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\n\r\n"])
+            self.writes = 0
+
+        async def write(
+            self, buffer: bytes, timeout: typing.Optional[float] = None
+        ) -> None:
+            self.writes += 1
+            if write_error and self.writes == 3:
+                raise httpcore.WriteError("Simulated write failure")
+            await super().write(buffer, timeout)
+
+    body = BodyWithClose() if with_close else Body()
+    origin = httpcore.Origin(b"https", b"example.com", 443)
+    async with httpcore.AsyncHTTP11Connection(origin, Stream()) as conn:
+        response = await conn.request("POST", "https://example.com/", content=body)
+        assert response.status == (413 if write_error else 200)
+        assert response.content == b""
+
+    assert body.close_count == (1 if with_close else 0)

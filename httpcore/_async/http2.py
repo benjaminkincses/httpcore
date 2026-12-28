@@ -183,9 +183,15 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
                     "stream_id": stream_id,
                 },
             )
-        except h2.exceptions.NoAvailableStreamIDError:  # pragma: nocover
+        except h2.exceptions.NoAvailableStreamIDError:
             self._used_all_stream_ids = True
             self._request_count -= 1
+            if stream_id is None:
+                # No stream was allocated, so nothing will call
+                # `_response_closed` to hand the stream permit back.
+                # Release it here, otherwise requests already waiting
+                # on the semaphore can block forever.
+                await self._max_streams_semaphore.release()
             raise ConnectionNotAvailable()
         except BaseException as exc:  # noqa: PIE786
             if stream_id is None:

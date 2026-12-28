@@ -1,3 +1,4 @@
+import h2.exceptions
 import hpack
 import hyperframe.frame
 import pytest
@@ -380,3 +381,45 @@ def test_http2_remote_max_streams_update():
                         conn._h2_state.local_settings.max_concurrent_streams,
                     )
                 i += 1
+
+
+
+def test_http2_no_available_stream_id_releases_stream_permit():
+    origin = httpcore.Origin(b"https", b"example.com", 443)
+    stream = httpcore.MockStream(
+        [
+            hyperframe.frame.SettingsFrame().serialize(),
+            hyperframe.frame.HeadersFrame(
+                stream_id=1,
+                data=hpack.Encoder().encode(
+                    [
+                        (b":status", b"200"),
+                        (b"content-type", b"plain/text"),
+                    ]
+                ),
+                flags=["END_HEADERS"],
+            ).serialize(),
+            hyperframe.frame.DataFrame(
+                stream_id=1, data=b"Hello, world!", flags=["END_STREAM"]
+            ).serialize(),
+        ]
+    )
+    with httpcore.HTTP2Connection(origin=origin, stream=stream) as conn:
+        response = conn.request("GET", "https://example.com/")
+        assert response.status == 200
+        assert response.content == b"Hello, world!"
+
+        def no_available_stream_id():
+            raise h2.exceptions.NoAvailableStreamIDError()
+
+        conn._h2_state.get_next_available_stream_id = no_available_stream_id
+
+        with pytest.raises(httpcore.ConnectionNotAvailable):
+            conn.request("GET", "https://example.com/")
+
+        assert conn._used_all_stream_ids
+        # Max streams starts at 1, so the failed request held the only
+        # stream permit. It must have been handed back: this request
+        # fails fast instead of blocking on the semaphore forever.
+        with pytest.raises(httpcore.ConnectionNotAvailable):
+            conn.request("GET", "https://example.com/")

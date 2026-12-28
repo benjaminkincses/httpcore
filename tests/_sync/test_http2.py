@@ -384,7 +384,7 @@ def test_http2_remote_max_streams_update():
 
 
 
-def test_http2_no_available_stream_id_releases_stream_permit():
+def test_http2_no_available_stream_id_releases_stream_permit(monkeypatch):
     origin = httpcore.Origin(b"https", b"example.com", 443)
     stream = httpcore.MockStream(
         [
@@ -412,7 +412,9 @@ def test_http2_no_available_stream_id_releases_stream_permit():
         def no_available_stream_id():
             raise h2.exceptions.NoAvailableStreamIDError()
 
-        conn._h2_state.get_next_available_stream_id = no_available_stream_id
+        monkeypatch.setattr(
+            conn._h2_state, "get_next_available_stream_id", no_available_stream_id
+        )
 
         with pytest.raises(httpcore.ConnectionNotAvailable):
             conn.request("GET", "https://example.com/")
@@ -423,3 +425,34 @@ def test_http2_no_available_stream_id_releases_stream_permit():
         # fails fast instead of blocking on the semaphore forever.
         with pytest.raises(httpcore.ConnectionNotAvailable):
             conn.request("GET", "https://example.com/")
+
+
+
+def test_http2_flow_control_rechecks_after_taking_read_lock():
+    origin = httpcore.Origin(b"https", b"example.com", 443)
+    stream = httpcore.MockStream(
+        [
+            hyperframe.frame.SettingsFrame().serialize(),
+            hyperframe.frame.HeadersFrame(
+                stream_id=1,
+                data=hpack.Encoder().encode([(b":status", b"200")]),
+                flags=["END_HEADERS"],
+            ).serialize(),
+            hyperframe.frame.DataFrame(
+                stream_id=1, data=b"ok", flags=["END_STREAM"]
+            ).serialize(),
+        ]
+    )
+    with httpcore.HTTP2Connection(origin, stream) as conn:
+        request = httpcore.Request(
+            "GET", "https://example.com/", headers={"host": "example.com"}
+        )
+        response = conn.handle_request(request)
+        assert response.status == 200
+        # Another stream may have received a WINDOW_UPDATE before we got
+        # the read lock. We must not read the network if flow is available.
+        assert len(stream._buffer) == 1
+        conn._receive_events(request, stream_id=1, wait_for_flow=True)
+        assert len(stream._buffer) == 1
+        assert response.read() == b"ok"
+        response.close()

@@ -19,7 +19,12 @@ from .._exceptions import (
     RemoteProtocolError,
 )
 from .._models import Origin, Request, Response
-from .._synchronization import AsyncLock, AsyncSemaphore, AsyncShieldCancellation
+from .._synchronization import (
+    AsyncLock,
+    AsyncSemaphore,
+    AsyncShieldCancellation,
+    AsyncThreadLock,
+)
 from .._trace import Trace
 from .interfaces import AsyncConnectionInterface
 
@@ -60,15 +65,15 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
         self._state_lock = AsyncLock()
         self._read_lock = AsyncLock()
         self._write_lock = AsyncLock()
-        # Guards the shared `h2` state machine on the send path, plus
-        # stream-ID allocation and the `_events` mapping. The same
-        # `HTTP2Connection` is handed to multiple threads by the connection
-        # pool (HTTP/2 multiplexing), and `h2` is not thread-safe: concurrent
-        # `send_headers` calls corrupt the HPACK encoder table ("deque mutated
-        # during iteration") and the streams dict ("dictionary changed size
-        # during iteration"), and concurrent `get_next_available_stream_id`
-        # calls can hand out duplicate stream IDs. (encode/httpx#3566)
+        # Stream IDs must be allocated in the same order as headers are
+        # sent. Keep this lock separate from body iteration so that streams
+        # can upload independently.
         self._send_lock = AsyncLock()
+        # The synchronous h2 state machine is shared between threads.
+        # This lock protects non-I/O operations only: never await or take
+        # another lock while holding it. It is a no-op for async tasks,
+        # which cannot interleave between awaits.
+        self._h2_lock = AsyncThreadLock()
         self._sent_connection_init = False
         self._used_all_stream_ids = False
         self._connection_error = False
@@ -129,9 +134,10 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
                 # its max_concurrent_streams value
                 self._max_streams = 1
 
-                local_settings_max_streams = (
-                    self._h2_state.local_settings.max_concurrent_streams
-                )
+                with self._h2_lock:
+                    local_settings_max_streams = (
+                        self._h2_state.local_settings.max_concurrent_streams
+                    )
                 self._max_streams_semaphore = AsyncSemaphore(local_settings_max_streams)
 
                 for _ in range(local_settings_max_streams - self._max_streams):
@@ -144,27 +150,22 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
         # `_send_lock`, leaves no stream-specific state to tear down.
         stream_id: int | None = None
         try:
-            # The send path mutates the shared `h2` state machine, which is
-            # not safe for concurrent use, so stream ID allocation and the
-            # send itself are serialized under a single lock. Note that h2
-            # requires `get_next_available_stream_id()` to be immediately
-            # followed by the matching `send_headers()` call, otherwise
-            # concurrent callers may be handed duplicate stream IDs. Without
-            # this, clients sharing one connection hit errors such as
-            # "deque mutated during iteration", "dictionary changed size
-            # during iteration", and `StreamIDTooLowError`.
-            # (encode/httpx#3566)
+            # Serialize stream allocation and the matching header send to
+            # avoid duplicate stream IDs (encode/httpx#3566).
             async with self._send_lock:
-                stream_id = self._h2_state.get_next_available_stream_id()
-                self._events[stream_id] = []
+                with self._h2_lock:
+                    stream_id = self._h2_state.get_next_available_stream_id()
+                    self._events[stream_id] = []
                 kwargs = {"request": request, "stream_id": stream_id}
                 async with Trace("send_request_headers", logger, request, kwargs):
                     await self._send_request_headers(
                         request=request,
                         stream_id=stream_id,
                     )
-                async with Trace("send_request_body", logger, request, kwargs):
-                    await self._send_request_body(request=request, stream_id=stream_id)
+            # Do not keep the send lock while awaiting application body
+            # producers or flow control on this stream.
+            async with Trace("send_request_body", logger, request, kwargs):
+                await self._send_request_body(request=request, stream_id=stream_id)
             async with Trace(
                 "receive_response_headers", logger, request, kwargs
             ) as trace:
@@ -231,27 +232,28 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
         # Need to set these manually here instead of manipulating via
         # __setitem__() otherwise the H2Connection will emit SettingsUpdate
         # frames in addition to sending the undesired defaults.
-        self._h2_state.local_settings = h2.settings.Settings(
-            client=True,
-            initial_values={
-                # Disable PUSH_PROMISE frames from the server since we don't do anything
-                # with them for now.  Maybe when we support caching?
-                h2.settings.SettingCodes.ENABLE_PUSH: 0,
-                # These two are taken from h2 for safe defaults
-                h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 100,
-                h2.settings.SettingCodes.MAX_HEADER_LIST_SIZE: 65536,
-            },
-        )
+        with self._h2_lock:
+            self._h2_state.local_settings = h2.settings.Settings(
+                client=True,
+                initial_values={
+                    # Disable PUSH_PROMISE frames from the server since we don't do anything
+                    # with them for now.  Maybe when we support caching?
+                    h2.settings.SettingCodes.ENABLE_PUSH: 0,
+                    # These two are taken from h2 for safe defaults
+                    h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 100,
+                    h2.settings.SettingCodes.MAX_HEADER_LIST_SIZE: 65536,
+                },
+            )
 
-        # Some websites (*cough* Yahoo *cough*) balk at this setting being
-        # present in the initial handshake since it's not defined in the original
-        # RFC despite the RFC mandating ignoring settings you don't know about.
-        del self._h2_state.local_settings[
-            h2.settings.SettingCodes.ENABLE_CONNECT_PROTOCOL
-        ]
+            # Some websites (*cough* Yahoo *cough*) balk at this setting being
+            # present in the initial handshake since it's not defined in the original
+            # RFC despite the RFC mandating ignoring settings you don't know about.
+            del self._h2_state.local_settings[
+                h2.settings.SettingCodes.ENABLE_CONNECT_PROTOCOL
+            ]
 
-        self._h2_state.initiate_connection()
-        self._h2_state.increment_flow_control_window(2**24)
+            self._h2_state.initiate_connection()
+            self._h2_state.increment_flow_control_window(2**24)
         await self._write_outgoing_data(request)
 
     # Sending the request...
@@ -283,8 +285,9 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
             )
         ]
 
-        self._h2_state.send_headers(stream_id, headers, end_stream=end_stream)
-        self._h2_state.increment_flow_control_window(2**24, stream_id=stream_id)
+        with self._h2_lock:
+            self._h2_state.send_headers(stream_id, headers, end_stream=end_stream)
+            self._h2_state.increment_flow_control_window(2**24, stream_id=stream_id)
         await self._write_outgoing_data(request)
 
     async def _send_request_body(self, request: Request, stream_id: int) -> None:
@@ -306,17 +309,25 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
         Send a single chunk of data in one or more data frames.
         """
         while data:
-            max_flow = await self._wait_for_outgoing_flow(request, stream_id)
-            chunk_size = min(len(data), max_flow)
-            chunk, data = data[:chunk_size], data[chunk_size:]
-            self._h2_state.send_data(stream_id, chunk)
-            await self._write_outgoing_data(request)
+            # Checking and consuming the shared flow-control window must
+            # be atomic with respect to other streams.
+            with self._h2_lock:
+                max_flow = self._outgoing_flow(stream_id)
+                if max_flow > 0:
+                    chunk_size = min(len(data), max_flow)
+                    chunk, data = data[:chunk_size], data[chunk_size:]
+                    self._h2_state.send_data(stream_id, chunk)
+            if max_flow > 0:
+                await self._write_outgoing_data(request)
+            else:
+                await self._receive_events(request, stream_id, wait_for_flow=True)
 
     async def _send_end_stream(self, request: Request, stream_id: int) -> None:
         """
         Send an empty data frame on on a given stream ID with the END_STREAM flag set.
         """
-        self._h2_state.end_stream(stream_id)
+        with self._h2_lock:
+            self._h2_state.end_stream(stream_id)
         await self._write_outgoing_data(request)
 
     # Receiving the response...
@@ -355,7 +366,8 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
                 assert event.flow_controlled_length is not None
                 assert event.data is not None
                 amount = event.flow_controlled_length
-                self._h2_state.acknowledge_received_data(amount, stream_id)
+                with self._h2_lock:
+                    self._h2_state.acknowledge_received_data(amount, stream_id)
                 await self._write_outgoing_data(request)
                 yield event.data
             elif isinstance(event, h2.events.StreamEnded):
@@ -369,15 +381,22 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
 
         Will read more data from the network if required.
         """
-        while not self._events.get(stream_id):
+        while True:
+            with self._h2_lock:
+                if self._events.get(stream_id):
+                    event = self._events[stream_id].pop(0)
+                    break
             await self._receive_events(request, stream_id)
-        event = self._events[stream_id].pop(0)
         if isinstance(event, h2.events.StreamReset):
             raise RemoteProtocolError(event)
         return event
 
     async def _receive_events(
-        self, request: Request, stream_id: int | None = None
+        self,
+        request: Request,
+        stream_id: int | None = None,
+        *,
+        wait_for_flow: bool = False,
     ) -> None:
         """
         Read some data from the network until we see one or more events
@@ -386,18 +405,26 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
         async with self._read_lock:
             if self._connection_terminated is not None:
                 last_stream_id = self._connection_terminated.last_stream_id
-                if stream_id and last_stream_id and stream_id > last_stream_id:
+                if (
+                    not wait_for_flow
+                    and stream_id
+                    and last_stream_id
+                    and stream_id > last_stream_id
+                ):
                     self._request_count -= 1
                     raise ConnectionNotAvailable()
                 raise RemoteProtocolError(self._connection_terminated)
 
-            # This conditional is a bit icky. We don't want to block reading if we've
-            # actually got an event to return for a given stream. We need to do that
-            # check *within* the atomic read lock. Though it also need to be optional,
-            # because when we call it from `_wait_for_outgoing_flow` we *do* want to
-            # block until we've available flow control, event when we have events
-            # pending for the stream ID we're attempting to send on.
-            if stream_id is None or not self._events.get(stream_id):
+            # Recheck after taking the read lock, because another stream
+            # may have already received our events or replenished our
+            # outgoing flow-control window while we were waiting.
+            with self._h2_lock:
+                if wait_for_flow:
+                    assert stream_id is not None
+                    should_read = self._outgoing_flow(stream_id) <= 0
+                else:
+                    should_read = stream_id is None or not self._events.get(stream_id)
+            if should_read:
                 events = await self._read_incoming_data(request)
                 for event in events:
                     if isinstance(event, h2.events.RemoteSettingsChanged):
@@ -416,8 +443,9 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
                             h2.events.StreamReset,
                         ),
                     ):
-                        if event.stream_id in self._events:
-                            self._events[event.stream_id].append(event)
+                        with self._h2_lock:
+                            if event.stream_id in self._events:
+                                self._events[event.stream_id].append(event)
 
                     elif isinstance(event, h2.events.ConnectionTerminated):
                         self._connection_terminated = event
@@ -431,10 +459,11 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
             h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS
         )
         if max_concurrent_streams:
-            new_max_streams = min(
-                max_concurrent_streams.new_value,
-                self._h2_state.local_settings.max_concurrent_streams,
-            )
+            with self._h2_lock:
+                new_max_streams = min(
+                    max_concurrent_streams.new_value,
+                    self._h2_state.local_settings.max_concurrent_streams,
+                )
             if new_max_streams and new_max_streams != self._max_streams:
                 while new_max_streams > self._max_streams:
                     await self._max_streams_semaphore.release()
@@ -445,12 +474,15 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
 
     async def _response_closed(self, stream_id: int) -> None:
         await self._max_streams_semaphore.release()
-        del self._events[stream_id]
+        with self._h2_lock:
+            del self._events[stream_id]
         async with self._state_lock:
-            if self._connection_terminated and not self._events:
+            with self._h2_lock:
+                no_events = not self._events
+            if self._connection_terminated and no_events:
                 await self.aclose()
 
-            elif self._state == HTTPConnectionState.ACTIVE and not self._events:
+            elif self._state == HTTPConnectionState.ACTIVE and no_events:
                 self._state = HTTPConnectionState.IDLE
                 if self._keepalive_expiry is not None:
                     now = time.monotonic()
@@ -459,9 +491,10 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
                     await self.aclose()
 
     async def aclose(self) -> None:
-        # Note that this method unilaterally closes the connection, and does
-        # not have any kind of locking in place around it.
-        self._h2_state.close_connection()
+        # Note that this method unilaterally closes the connection, without
+        # waiting for any pending network I/O.
+        with self._h2_lock:
+            self._h2_state.close_connection()
         self._state = HTTPConnectionState.CLOSED
         await self._network_stream.aclose()
 
@@ -491,7 +524,8 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
             self._connection_error = True
             raise exc
 
-        events: list[h2.events.Event] = self._h2_state.receive_data(data)
+        with self._h2_lock:
+            events: list[h2.events.Event] = self._h2_state.receive_data(data)
 
         return events
 
@@ -500,7 +534,8 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
         timeout = timeouts.get("write", None)
 
         async with self._write_lock:
-            data_to_send = self._h2_state.data_to_send()
+            with self._h2_lock:
+                data_to_send = self._h2_state.data_to_send()
 
             if self._write_exception is not None:
                 raise self._write_exception  # pragma: nocover
@@ -522,23 +557,12 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
 
     # Flow control...
 
-    async def _wait_for_outgoing_flow(self, request: Request, stream_id: int) -> int:
-        """
-        Returns the maximum allowable outgoing flow for a given stream.
-
-        If the allowable flow is zero, then waits on the network until
-        WindowUpdated frames have increased the flow rate.
-        https://tools.ietf.org/html/rfc7540#section-6.9
-        """
-        local_flow: int = self._h2_state.local_flow_control_window(stream_id)
-        max_frame_size: int = self._h2_state.max_outbound_frame_size
-        flow = min(local_flow, max_frame_size)
-        while flow == 0:
-            await self._receive_events(request)
-            local_flow = self._h2_state.local_flow_control_window(stream_id)
-            max_frame_size = self._h2_state.max_outbound_frame_size
-            flow = min(local_flow, max_frame_size)
-        return flow
+    def _outgoing_flow(self, stream_id: int) -> int:
+        """Return the available outgoing flow, with the h2 lock held."""
+        return min(
+            self._h2_state.local_flow_control_window(stream_id),
+            self._h2_state.max_outbound_frame_size,
+        )
 
     # Interface for connection pooling...
 
@@ -546,15 +570,16 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
         return origin == self._origin
 
     def is_available(self) -> bool:
-        return (
-            self._state != HTTPConnectionState.CLOSED
-            and not self._connection_error
-            and not self._used_all_stream_ids
-            and not (
-                self._h2_state.state_machine.state
-                == h2.connection.ConnectionState.CLOSED
+        with self._h2_lock:
+            return (
+                self._state != HTTPConnectionState.CLOSED
+                and not self._connection_error
+                and not self._used_all_stream_ids
+                and not (
+                    self._h2_state.state_machine.state
+                    == h2.connection.ConnectionState.CLOSED
+                )
             )
-        )
 
     def has_expired(self) -> bool:
         now = time.monotonic()

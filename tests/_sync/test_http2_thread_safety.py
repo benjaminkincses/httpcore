@@ -148,3 +148,98 @@ def test_http2_connection_is_thread_safe():
         f"{len(errors)} request(s) failed out of {n_threads * n_requests}: "
         f"{sorted({type(e).__name__ for e in errors})}"
     )
+
+
+def test_http2_paused_upload_does_not_block_another_stream():
+    origin = httpcore.Origin(b"https", b"example.org", 443)
+    connection = httpcore.HTTP2Connection(origin=origin, stream=FakeStream())
+    body_started = threading.Event()
+    release_body = threading.Event()
+    fast_finished = threading.Event()
+    statuses: typing.Dict[str, int] = {}
+    errors: typing.List[Exception] = []
+
+    def body() -> typing.Iterator[bytes]:
+        body_started.set()
+        assert release_body.wait(10)
+        yield b"x" * 100_000
+
+    def send_upload() -> None:
+        try:
+            response = connection.request(
+                "POST", "https://example.org/upload", content=body()
+            )
+            statuses["upload"] = response.status
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def send_fast() -> None:
+        try:
+            response = connection.request("GET", "https://example.org/fast")
+            statuses["fast"] = response.status
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+        finally:
+            fast_finished.set()
+
+    with connection:
+        assert connection.request("GET", "https://example.org/warm").status == 200
+        upload_thread = threading.Thread(target=send_upload)
+        fast_thread = threading.Thread(target=send_fast)
+        upload_thread.start()
+        assert body_started.wait(5)
+        fast_thread.start()
+        try:
+            assert fast_finished.wait(5), "the paused upload blocked another stream"
+            assert statuses["fast"] == 200
+        finally:
+            release_body.set()
+            upload_thread.join(10)
+            fast_thread.join(10)
+
+    assert not upload_thread.is_alive()
+    assert not fast_thread.is_alive()
+    assert errors == []
+    assert statuses["upload"] == 200
+
+
+def test_http2_concurrent_uploads_share_flow_control():
+    origin = httpcore.Origin(b"https", b"example.org", 443)
+    connection = httpcore.HTTP2Connection(origin=origin, stream=FakeStream())
+    body_barrier = threading.Barrier(2, timeout=5)
+    responses: typing.List[int] = []
+    errors: typing.List[Exception] = []
+    result_lock = threading.Lock()
+
+    def body() -> typing.Iterator[bytes]:
+        body_barrier.wait()
+        # More than the connection's initial send window, requiring both
+        # streams to wait for and share WINDOW_UPDATE frames.
+        yield b"x" * 256_000
+
+    def send_upload() -> None:
+        try:
+            response = connection.request(
+                "POST",
+                "https://example.org/upload",
+                content=body(),
+                extensions={"timeout": {"read": 5, "write": 5}},
+            )
+            with result_lock:
+                responses.append(response.status)
+        except Exception as exc:  # pragma: no cover
+            with result_lock:
+                errors.append(exc)
+
+    with connection:
+        assert connection.request("GET", "https://example.org/warm").status == 200
+        threads = [
+            threading.Thread(target=send_upload, daemon=True) for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert responses == [200, 200]
